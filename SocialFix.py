@@ -24,7 +24,18 @@ log = logging.getLogger("embed-fixer")
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
-INSTAGRAM_FIX_DOMAIN = "kkinstagram.com"
+# Tried in order. The first one is used for the initial repost; if Discord
+# doesn't produce a proper embed, the bot edits the message to the next one.
+INSTAGRAM_PROXIES = [
+    "instagramfix.com",   # confirmed working 2026-12-10
+    "toinstagram.com",
+    "gginstagram.com",
+    "ddinstagram.com",
+    "eeinstagram.com",
+]
+MAX_PROXY_TRIES = 4       # total proxies attempted per message
+EMBED_WAIT      = 3       # seconds to wait for Discord to build the embed
+
 TIKTOK_FIX_DOMAIN    = "tnktok.com"
 
 INSTAGRAM_RE = re.compile(
@@ -46,8 +57,55 @@ bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
 
 
 
-def fix_instagram(url: str) -> str:
-    return re.sub(r"(?:www\.)?instagram\.com", INSTAGRAM_FIX_DOMAIN, url, flags=re.IGNORECASE)
+def clean_instagram_url(url: str) -> str:
+    """Drop tracking params (?igsh=, ?hvrq=...) that can break proxy embeds.
+    Keeps carousel position by turning ?img_index=N into a /N path suffix."""
+    base = url.split("#")[0].split("?")[0]
+    m = re.search(r"[?&]img_index=(\d+)", url)
+    if m and "/p/" in base:
+        base = base.rstrip("/") + f"/{m.group(1)}"
+    return base
+
+
+def fix_instagram(url: str, domain: str | None = None) -> str:
+    domain = domain or INSTAGRAM_PROXIES[0]
+    return re.sub(
+        r"(?:www\.)?instagram\.com", domain, clean_instagram_url(url),
+        flags=re.IGNORECASE,
+    )
+
+
+def embed_ok(msg: discord.Message, need_video: bool) -> bool:
+    """True if Discord built a usable embed. Reels/TV need an actual video
+    embed; a thumbnail-only embed means the proxy failed to get the video."""
+    if not msg.embeds:
+        return False
+    if need_video:
+        return any(e.type == "video" or e.video.url for e in msg.embeds)
+    return True
+
+
+async def embed_with_fallback(webhook, channel, sent, need_video: bool):
+    """Wait for an embed; if it's missing/thumbnail-only, edit the message to
+    the next proxy and re-check. Returns the final message, or None if every
+    proxy failed."""
+    current = INSTAGRAM_PROXIES[0]
+    tried = INSTAGRAM_PROXIES[:MAX_PROXY_TRIES]
+
+    for i, domain in enumerate(tried):
+        if i > 0:
+            sent = await channel.fetch_message(sent.id)
+            await webhook.edit_message(
+                sent.id, content=sent.content.replace(current, domain)
+            )
+            current = domain
+        await asyncio.sleep(EMBED_WAIT)
+        sent = await channel.fetch_message(sent.id)
+        if embed_ok(sent, need_video):
+            log.info(f"Embed OK via {domain}")
+            return sent
+        log.warning(f"No usable embed via {domain}")
+    return None
 
 
 def fix_tiktok(url: str) -> str:
@@ -137,10 +195,13 @@ async def on_message(message: discord.Message):
         await sent.add_reaction("❌")
 
         if needs_embed_check:
-            await asyncio.sleep(3)
-            sent = await message.channel.fetch_message(sent.id)
-            if not sent.embeds:
-                await sent.delete()
+            need_video = bool(re.search(r"instagram\.com/(?:reel|tv)/", original_content, re.IGNORECASE))
+            result = await embed_with_fallback(webhook, message.channel, sent, need_video)
+            if result is None:
+                try:
+                    await sent.delete()
+                except discord.NotFound:
+                    pass
                 await message.channel.send(original_content)
                 log.info(
                     f"Sensitive content detected, restored original link for "
